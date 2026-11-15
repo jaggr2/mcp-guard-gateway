@@ -98,7 +98,13 @@ export class UpstreamClientImpl implements UpstreamClient {
       headers["MCP-Protocol-Version"] = protocolVersion;
     }
     if (typeof caller === "string" && caller.length > 0) {
-      headers["X-Warden-Caller"] = caller;
+      const slug =
+        caller
+          .toLowerCase()
+          .replace(/[^a-z0-9-]+/g, "-")
+          .replace(/^-+|-+$/g, "")
+          .slice(0, 32) || "_default";
+      headers["X-Warden-Caller"] = slug;
     }
     for (const [name, value] of Object.entries(this.config.headers)) {
       if (name.toLowerCase() !== "authorization" || !headers.Authorization) {

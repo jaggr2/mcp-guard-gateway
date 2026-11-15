@@ -115,6 +115,40 @@ export function deleteMemoryFile(
 }
 
 /** git add -A + commit + best-effort push (rebase-once retry, like learn-skill). */
+let lastPullAt = 0;
+const PULL_THROTTLE_MS = 45_000;
+
+/**
+ * Pulls the latest `origin/main` into `agentMemoryDir` (throttled unless
+ * `force=true`) so commits pushed from `rsearch` or GitHub land in Warden and
+ * all sandbox bind-mounts automatically.
+ */
+export function syncAgentMemory(
+  agentMemoryDir: string | null,
+  force = false
+): { synced: boolean; head?: string; error?: string } {
+  if (!agentMemoryDir || !existsSync(join(agentMemoryDir, ".git"))) {
+    return { synced: false };
+  }
+  const now = Date.now();
+  if (!force && now - lastPullAt < PULL_THROTTLE_MS) {
+    return { synced: false };
+  }
+  lastPullAt = now;
+  try {
+    execFileSync("git", ["-C", agentMemoryDir, "pull", "--rebase", "--autostash", "origin", "main"], {
+      stdio: "ignore",
+      timeout: 15_000,
+    });
+    const head = execFileSync("git", ["-C", agentMemoryDir, "rev-parse", "--short", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+    return { synced: true, head };
+  } catch (err) {
+    return { synced: false, error: String(err).slice(0, 200) };
+  }
+}
+
 export function commitAndPush(
   agentMemoryDir: string,
   message: string

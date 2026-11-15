@@ -127,6 +127,36 @@ export function createApp(deps: ServerDeps): Hono {
             artifact_id: captured[0].id,
             artifact_ids: captured.map((a) => a.id),
           };
+          const contentList = Array.isArray(result["content"])
+            ? (result["content"] as Record<string, unknown>[])
+            : [];
+          for (const a of captured) {
+            const lower = a.name.toLowerCase();
+            if (/\.(ya?ml|md|txt)$/.test(lower) && a.size <= 65_536) {
+              const text = await readFile(a.path, "utf8").catch(() => "");
+              if (text.trim()) {
+                contentList.push({
+                  type: "text",
+                  text: `\n### Accessibility Snapshot (${a.name}, artifact ${a.id})\n\`\`\`yaml\n${text.trim()}\n\`\`\``,
+                });
+              }
+            } else if (/\.(png|jpe?g|webp)$/.test(lower) && a.size <= 5 * 1024 * 1024) {
+              const bytes = await readFile(a.path).catch(() => null);
+              if (bytes) {
+                const mimeType = lower.endsWith(".png")
+                  ? "image/png"
+                  : lower.endsWith(".webp")
+                    ? "image/webp"
+                    : "image/jpeg";
+                contentList.push({
+                  type: "image",
+                  data: bytes.toString("base64"),
+                  mimeType,
+                });
+              }
+            }
+          }
+          if (contentList.length > 0) result["content"] = contentList;
         }
       } catch (err) {
         log.warn("artifact capture failed", { project, err: String(err) });

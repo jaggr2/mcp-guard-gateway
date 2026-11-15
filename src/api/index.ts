@@ -7,7 +7,7 @@ import type { GatewayConfig } from "../config";
 import type { HermesBridge } from "../hermes/bridge";
 import { NoopHermesBridge } from "../hermes/bridge";
 import { buildDeps } from "../mcp";
-import { deleteMemoryFile, readMemoryFile, writeMemoryFile } from "../memory/files";
+import { deleteMemoryFile, readMemoryFile, syncAgentMemory, writeMemoryFile } from "../memory/files";
 import {
   checkSkillSource,
   listSkillSources,
@@ -408,6 +408,7 @@ export function registerApi(
     if (!dir || !existsSync(dir)) {
       return c.json({ error: "agent-memory not mounted", path: dir ?? null }, 503);
     }
+    syncAgentMemory(dir, c.req.query("sync") === "1");
     const listNames = (p: string): string[] => {
       try {
         return readdirSync(p).filter((n) => !n.startsWith("."));
@@ -448,19 +449,37 @@ export function registerApi(
       .sort()
       .map((name) => ({ name, path: `memories/${name}` }));
 
-    const journal = listNames(join(dir, "journal"))
+    const journalSubdirs = listNames(join(dir, "journal"))
       .filter((name) => isDir(join(dir, "journal", name)))
       .sort()
       .map((name) => {
         const files = listNames(join(dir, "journal", name)).sort();
         return { name, count: files.length, files, path: `journal/${name}` };
       });
+    const dailyJournals = listNames(join(dir, "journal"))
+      .filter((name) => !isDir(join(dir, "journal", name)) && name.endsWith(".md"))
+      .sort()
+      .reverse();
+    const journal = [
+      ...(dailyJournals.length > 0
+        ? [{ name: "daily", count: dailyJournals.length, files: dailyJournals, path: "journal" }]
+        : []),
+      ...journalSubdirs,
+    ];
 
     const other = listNames(dir)
       .filter((name) => !isDir(join(dir, name)))
       .sort();
 
     return c.json({ root: dir, skills, memories, journal, other });
+  });
+
+  api.post("/memory/sync", operator, (c) => {
+    const dir = config.agentMemoryDir;
+    if (!dir || !existsSync(dir)) {
+      return c.json({ error: "agent-memory not mounted", path: dir ?? null }, 503);
+    }
+    return c.json(syncAgentMemory(dir, true));
   });
 
   // Memory file detail (view + manual edit) -----------------------------------

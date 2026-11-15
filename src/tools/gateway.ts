@@ -1,7 +1,10 @@
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
 import type { Deps } from "../deps";
 import type { CallToolResult, Tool } from "../types";
 import { errorResult, jsonResult } from "../types";
 import { checkApproval } from "../guards/hitl";
+import { readMemoryFile, syncAgentMemory } from "../memory/files";
 import { processLearningProposal } from "../memory/learning";
 import { SecretBox } from "../secrets";
 
@@ -85,6 +88,53 @@ export const GATEWAY_TOOLS: Tool[] = [
         },
       },
       required: ["kind", "target_path", "title", "content"],
+    },
+  },
+  {
+    name: "warden_memory_list",
+    description:
+      "List all skills, domain memories, and daily journal files in the shared jaggr2/agent-memory repository (pulls latest from GitHub first).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sync: {
+          type: "boolean",
+          description: "Force a git pull from origin/main before listing (default true).",
+        },
+      },
+    },
+  },
+  {
+    name: "warden_memory_read",
+    description:
+      "Read a file from the shared jaggr2/agent-memory repository (e.g. 'MEMORY.md', 'memories/user-context.md', 'skills/daily-briefing/SKILL.md', or 'journal/2026-11-15.md').",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: {
+          type: "string",
+          description: "Relative path inside jaggr2/agent-memory.",
+        },
+      },
+      required: ["path"],
+    },
+  },
+  {
+    name: "warden_daily_briefing_context",
+    description:
+      "Gather the unified daily briefing inputs for a given date (YYYY-MM-DD): Home Assistant calendar appointments (placeholders/focus blocks excluded, formatted as Logseq outliner lines), Homelab Ops & GitHub issues/PRs digest, pending HITL approvals, and the previous days' journal/YYYY-MM-DD.md briefings so already-briefed items are not repeated.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        date: {
+          type: "string",
+          description: "Target date in YYYY-MM-DD format (defaults to today in Europe/Zurich).",
+        },
+        days_back: {
+          type: "number",
+          description: "How many previous days of journal/YYYY-MM-DD.md to include for anti-repetition (default 4, max 7).",
+        },
+      },
     },
   },
 ];
@@ -177,7 +227,266 @@ export async function callGatewayTool(
         status: res.learning.status,
       });
     }
+    case "warden_memory_list": {
+      const dir = deps.config.agentMemoryDir;
+      if (!dir || !existsSync(dir)) {
+        return errorResult("agent-memory not mounted on Warden");
+      }
+      const syncRes = syncAgentMemory(dir, args.sync !== false);
+      const listDir = (sub: string): string[] => {
+        try {
+          return readdirSync(join(dir, sub)).filter((n) => !n.startsWith(".")).sort();
+        } catch {
+          return [];
+        }
+      };
+      return jsonResult({
+        sync: syncRes,
+        memories: listDir("memories").map((n) => `memories/${n}`),
+        skills: listDir("skills").map((n) => `skills/${n}/SKILL.md`),
+        journals: listDir("journal").map((n) => `journal/${n}`),
+      });
+    }
+    case "warden_memory_read": {
+      const dir = deps.config.agentMemoryDir;
+      if (!dir || !existsSync(dir)) {
+        return errorResult("agent-memory not mounted on Warden");
+      }
+      const rawPath = typeof args.path === "string" ? args.path : "";
+      if (!rawPath) return errorResult("Missing required argument 'path'");
+      syncAgentMemory(dir, false);
+      const res = readMemoryFile(dir, rawPath);
+      if ("error" in res) return errorResult(res.error);
+      return jsonResult(res);
+    }
+    case "warden_daily_briefing_context": {
+      return buildDailyBriefingContext(deps, args);
+    }
     default:
       return errorResult(`Unknown gateway tool: ${name}`);
   }
+}
+
+const PLACEHOLDER_CALENDAR_RE =
+  /\b(placeholder|platzhalter|blocker|fokuszeit|focus\s*time|hold|dns|out\s*of\s*office|busy|keine\s*termine)\b/i;
+
+const ACTIVE_CALENDARS = [
+  "calendar.roger_jaggi_gmail_com",
+  "calendar.familie",
+  "calendar.special",
+  "calendar.geburtstage",
+  "calendar.post",
+  "calendar.feiertage_in_der_schweiz",
+  "calendar.holidays_switzerland_bern",
+];
+
+function formatZurichDate(d: Date): string {
+  return new Intl.DateTimeFormat("sv-SE", {
+    timeZone: "Europe/Zurich",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(d);
+}
+
+function formatZurichTime(isoOrDate: string): string {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(isoOrDate)) return "Ganztägig";
+  const d = new Date(isoOrDate);
+  if (Number.isNaN(d.getTime())) return isoOrDate;
+  return new Intl.DateTimeFormat("de-CH", {
+    timeZone: "Europe/Zurich",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).format(d);
+}
+
+async function buildDailyBriefingContext(
+  deps: Deps,
+  args: Record<string, unknown>
+): Promise<CallToolResult> {
+  const targetDate =
+    typeof args.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(args.date.trim())
+      ? args.date.trim()
+      : formatZurichDate(new Date());
+  const daysBack = Math.max(1, Math.min(typeof args.days_back === "number" ? args.days_back : 4, 7));
+
+  const dir = deps.config.agentMemoryDir;
+  if (dir && existsSync(dir)) {
+    syncAgentMemory(dir, true);
+  }
+
+  // 1. Read previous days' journal/YYYY-MM-DD.md files (anti-repetition context)
+  const priorJournals: { date: string; content: string }[] = [];
+  let existingTodayJournal: string | null = null;
+  if (dir && existsSync(dir)) {
+    const todayFile = join(dir, "journal", `${targetDate}.md`);
+    if (existsSync(todayFile) && statSync(todayFile).isFile()) {
+      existingTodayJournal = readFileSync(todayFile, "utf8").slice(0, 16_000);
+    }
+    const baseMs = new Date(`${targetDate}T12:00:00Z`).getTime();
+    for (let i = 1; i <= daysBack; i++) {
+      const prevDate = formatZurichDate(new Date(baseMs - i * 86_400_000));
+      const p = join(dir, "journal", `${prevDate}.md`);
+      if (existsSync(p) && statSync(p).isFile()) {
+        priorJournals.push({
+          date: prevDate,
+          content: readFileSync(p, "utf8").slice(0, 8_000),
+        });
+      }
+    }
+  }
+
+  // 2. Fetch Home Assistant calendar events for targetDate
+  const hassUrl = (deps.config.hassUrl ?? deps.configStore.getSetting("hass.url") ?? "").replace(/\/$/, "");
+  const hassToken = deps.config.hassToken ?? deps.configStore.getSetting("hass.token") ?? "";
+  const calendarEvents: {
+    calendar: string;
+    timeRange: string;
+    summary: string;
+    location?: string;
+    description?: string;
+    markdownLine: string;
+  }[] = [];
+
+  if (hassUrl && hassToken) {
+    const startIso = `${targetDate}T00:00:00Z`;
+    const endIso = `${targetDate}T23:59:59Z`;
+    for (const cal of ACTIVE_CALENDARS) {
+      try {
+        const res = await fetch(
+          `${hassUrl}/api/calendars/${encodeURIComponent(cal)}?start=${encodeURIComponent(startIso)}&end=${encodeURIComponent(endIso)}`,
+          {
+            headers: { Authorization: `Bearer ${hassToken}` },
+            signal: AbortSignal.timeout(8_000),
+          }
+        );
+        if (!res.ok) continue;
+        const events = (await res.json()) as {
+          summary?: string;
+          start?: { dateTime?: string; date?: string };
+          end?: { dateTime?: string; date?: string };
+          location?: string;
+          description?: string;
+        }[];
+        for (const ev of events) {
+          const summary = (ev.summary ?? "").trim();
+          if (!summary || PLACEHOLDER_CALENDAR_RE.test(summary)) continue;
+          const rawStart = ev.start?.dateTime ?? ev.start?.date ?? "";
+          const rawEnd = ev.end?.dateTime ?? ev.end?.date ?? "";
+          const timeRange =
+            ev.start?.date && !ev.start?.dateTime
+              ? "Ganztägig"
+              : `${formatZurichTime(rawStart)}–${formatZurichTime(rawEnd)}`;
+          const peopleOrLoc = [ev.location?.trim(), extractPeopleHint(ev.description)]
+            .filter(Boolean)
+            .join(", ");
+          const suffix = peopleOrLoc ? ` — ${peopleOrLoc}` : "";
+          calendarEvents.push({
+            calendar: cal.replace(/^calendar\./, ""),
+            timeRange,
+            summary,
+            ...(ev.location ? { location: ev.location } : {}),
+            ...(ev.description ? { description: ev.description.slice(0, 400) } : {}),
+            markdownLine: `- **${timeRange}** — ${summary}${suffix}\n  - Notizen: `,
+          });
+        }
+      } catch {
+        /* ignore individual calendar errors */
+      }
+    }
+    calendarEvents.sort((a, b) => a.timeRange.localeCompare(b.timeRange));
+  }
+
+  // 3. Read homelab deterministic ops digest snapshot + open GitHub issues
+  let opsDigestSnapshot: Record<string, unknown> | null = null;
+  const opsSnapshotPath = "/var/lib/warden/ops-digest-latest.json";
+  if (existsSync(opsSnapshotPath)) {
+    try {
+      opsDigestSnapshot = JSON.parse(readFileSync(opsSnapshotPath, "utf8")) as Record<string, unknown>;
+    } catch {
+      opsDigestSnapshot = null;
+    }
+  }
+
+  const secretBox = new SecretBox(deps.config.masterKey);
+  const ghCipher = deps.configStore.getSecret("GITHUB_SANDBOX_TOKEN");
+  const ghToken = ghCipher
+    ? (() => {
+        try {
+          return secretBox.decrypt(ghCipher);
+        } catch {
+          return null;
+        }
+      })()
+    : process.env.GITHUB_SANDBOX_TOKEN ?? process.env.GITHUB_TOKEN ?? null;
+
+  const githubIssues: { repo: string; number: number; title: string; labels: string[]; updatedAt: string; url: string }[] = [];
+  if (ghToken) {
+    for (const repo of ["jaggr2/home-control-server-config", "jaggr2/rsearch"]) {
+      try {
+        const res = await fetch(`https://api.github.com/repos/${repo}/issues?state=open&per_page=30`, {
+          headers: {
+            Authorization: `Bearer ${ghToken}`,
+            Accept: "application/vnd.github+json",
+            "User-Agent": "warden-gateway",
+          },
+          signal: AbortSignal.timeout(8_000),
+        });
+        if (!res.ok) continue;
+        const rows = (await res.json()) as {
+          number: number;
+          title: string;
+          labels?: { name?: string }[];
+          updated_at?: string;
+          html_url?: string;
+          pull_request?: unknown;
+        }[];
+        for (const r of rows) {
+          // Issue #96 is the permanent secops watch item — exclude from daily noise unless modified
+          if (repo.endsWith("home-control-server-config") && r.number === 96) continue;
+          githubIssues.push({
+            repo,
+            number: r.number,
+            title: r.title,
+            labels: (r.labels ?? []).map((l) => l.name ?? "").filter(Boolean),
+            updatedAt: r.updated_at ?? "",
+            url: r.html_url ?? "",
+          });
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  const pendingApprovals = await deps.store.listApprovals("pending");
+  const globalUsage = deps.configStore.getGlobalUsageSummary();
+
+  return jsonResult({
+    date: targetDate,
+    timezone: "Europe/Zurich",
+    existingTodayJournal,
+    priorJournals,
+    calendarEvents,
+    githubIssues,
+    opsDigestSnapshot,
+    wardenStatus: {
+      pendingApprovals: pendingApprovals.map((a) => ({
+        id: a.id,
+        tool: a.tool,
+        reason: a.reason,
+        createdAt: a.created_at,
+      })),
+      llmCostTodayUsd: globalUsage.costTodayUsd,
+      llmCostMonthUsd: globalUsage.costMonthUsd,
+    },
+  });
+}
+
+function extractPeopleHint(description: string | undefined): string {
+  if (!description) return "";
+  const emails = description.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) ?? [];
+  const filtered = emails.filter((e) => !e.toLowerCase().includes("roger.jaggi"));
+  return filtered.slice(0, 5).join(", ");
 }
