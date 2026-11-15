@@ -97,6 +97,103 @@ export function renderWardenInitJs(project: ProjectRow): string {
 })();\n`;
 }
 
+/*
+ * The OpenCode SPA ships a Workbox service worker (precache +
+ * createHandlerBoundToURL -> navigations are served from cache). That is the
+ * "zombie tab" root cause behind an edge like Cloudflare Access: a cached shell
+ * keeps booting while every API call dies at the edge, and HTML-injected hooks
+ * would never load either. The proxy therefore answers /sw.js with this inert
+ * replacement (same approach as oc-auth-bridge.py in home-control-server-config,
+ * which solved the identical problem for oc-server.jaggi.xyz on 2026-11-15): it
+ * drops the old precache on activate and never intercepts fetches, so from then
+ * on every request goes to the network and injected scripts stay fresh.
+ */
+export const SW_PATH = "/sw.js";
+export const SW_NEUTRAL_JS = `/* warden sandbox proxy: neutralized service worker (replaces OpenCode's Workbox SW). */
+self.addEventListener("install", function () { self.skipWaiting(); });
+self.addEventListener("activate", function (e) {
+  e.waitUntil(caches.keys().then(function (keys) {
+    return Promise.all(keys.map(function (k) { return caches.delete(k); }));
+  }));
+});
+`;
+
+/*
+ * CF Access session recovery hook (injected into HTML as <script src>, which
+ * OpenCode's `script-src 'self'` CSP permits). When the CF Access session dies,
+ * same-origin fetches are 302-redirected to the Access login page and the SPA
+ * spins forever on a dead event stream. The wrapper probes failing same-origin
+ * fetches with redirect:'manual' - an opaque redirect means the edge bounced us -
+ * and bounces the top-level navigation through the login once, then falls back
+ * to a click-to-login banner. Ported 1:1 from oc-auth-bridge.py (substring
+ * check instead of the regex literal keeps this template escape-free).
+ */
+export const RECOVERY_PATH = "/_cf-access-recovery.js";
+export const RECOVERY_JS = `/* warden sandbox proxy: CF Access session recovery for the OpenCode SPA. */
+(function () {
+  if (window.__cfAccessRecovery) return;
+  window.__cfAccessRecovery = true;
+  var LOGIN_URL = "cloudflareaccess.com/cdn-cgi/access/login";
+  var lastProbe = 0;
+  var raw = window.fetch;
+  function navigate() {
+    var key = "__cf_access_recovery_nav";
+    try {
+      if (sessionStorage.getItem(key)) { banner(); return; }
+      sessionStorage.setItem(key, String(Date.now()));
+    } catch (e) {}
+    location.replace(location.pathname + "?_cfrecovery=" + Date.now());
+  }
+  function banner() {
+    if (document.getElementById("__cf_access_banner")) return;
+    var el = document.createElement("div");
+    el.id = "__cf_access_banner";
+    el.textContent = "CF Access-Session abgelaufen \u2014 hier klicken, um dich erneut anzumelden";
+    el.style.cssText = "position:fixed;top:0;left:0;right:0;z-index:2147483647;" +
+      "background:#b91c1c;color:#fff;font:14px/1.5 sans-serif;padding:10px 16px;" +
+      "cursor:pointer;text-align:center";
+    el.onclick = function () {
+      try { sessionStorage.removeItem("__cf_access_recovery_nav"); } catch (e) {}
+      location.replace(location.pathname + "?_cfrecovery=" + Date.now());
+    };
+    (document.body || document.documentElement).appendChild(el);
+  }
+  function probe(url) {
+    var now = Date.now();
+    if (now - lastProbe < 5000) return;
+    lastProbe = now;
+    try {
+      raw(url, { redirect: "manual" }).then(function (r) {
+        if (r && r.type === "opaqueredirect") navigate();
+      }).catch(function () {});
+    } catch (e) {}
+  }
+  window.fetch = function (input, init) {
+    return raw.apply(this, arguments).catch(function (err) {
+      try {
+        var u = typeof input === "string" ? input : (input && input.url) || "";
+        if (u.charAt(0) === "/" || u.indexOf(location.origin) === 0) probe(u);
+      } catch (e) {}
+      throw err;
+    });
+  };
+  var XO = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function (m, u) {
+    this.__cfUrl = u;
+    return XO.apply(this, arguments);
+  };
+  var XS = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.send = function () {
+    try {
+      this.addEventListener("loadend", function () {
+        if (this.responseURL && this.responseURL.indexOf(LOGIN_URL) !== -1) navigate();
+      });
+    } catch (e) {}
+    return XS.apply(this, arguments);
+  };
+})();
+`;
+
 export function renderSandboxPickerHtml(projects: ProjectRow[], activeSlug: string | null): string {
   const cards = projects
     .map(
@@ -237,6 +334,27 @@ export async function handleSandboxReverseProxy(
       },
     });
   }
+  // Never proxy these to the upstream: the neutral SW replaces OpenCode's
+  // Workbox SW (zombie-tab fix), the recovery hook re-logins dead CF Access
+  // sessions. Both are described in the block comments above.
+  if (reqUrl.pathname === SW_PATH) {
+    return new Response(SW_NEUTRAL_JS, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/javascript; charset=utf-8",
+        "Cache-Control": "no-store",
+      },
+    });
+  }
+  if (reqUrl.pathname === RECOVERY_PATH) {
+    return new Response(RECOVERY_JS, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/javascript; charset=utf-8",
+        "Cache-Control": "no-store",
+      },
+    });
+  }
 
   configStore.touchProjectActivity(slug, "running");
 
@@ -289,7 +407,7 @@ export async function handleSandboxReverseProxy(
       const html = await res.text();
       const injected = html.replace(
         "<script type=\"module\"",
-        `<script src="/__warden-init.js"></script><script type="module"`
+        `<script src="/__warden-init.js"></script><script src="${RECOVERY_PATH}"></script><script type="module"`
       );
       return new Response(injected, { status: res.status, headers: outHeaders });
     }
