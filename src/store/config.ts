@@ -64,6 +64,8 @@ export interface ProjectRow {
   browserAllowedDomains: string;
   /** Browser Broker: CSV of private hostnames/IPs navigation may still reach (exact match, port suffix allowed). */
   browserInternalTargets: string;
+  /** SSH access: comma/space-separated CIDR list pinning minted certs to the project's network. */
+  sourceCidrs: string;
   tokenHash: string | null;
   status: string;
   branch: string;
@@ -138,6 +140,7 @@ function mapProjectRow(r: Record<string, unknown>): ProjectRow {
     allowedUpstreams: String(r.allowed_upstreams ?? "*"),
     browserAllowedDomains: String(r.browser_allowed_domains ?? ""),
     browserInternalTargets: String(r.browser_internal_targets ?? ""),
+    sourceCidrs: String(r.source_cidrs ?? ""),
     tokenHash: r.token_hash == null ? null : String(r.token_hash),
     status: String(r.status ?? "stopped"),
     branch: String(r.branch ?? "main"),
@@ -436,8 +439,11 @@ export class ConfigStore {
   }
 
   upsertProject(
-    p: Omit<ProjectRow, "createdAt" | "updatedAt" | "browserAllowedDomains" | "browserInternalTargets"> &
-      Partial<Pick<ProjectRow, "browserAllowedDomains" | "browserInternalTargets">>
+    p: Omit<
+      ProjectRow,
+      "createdAt" | "updatedAt" | "browserAllowedDomains" | "browserInternalTargets" | "sourceCidrs"
+    > &
+      Partial<Pick<ProjectRow, "browserAllowedDomains" | "browserInternalTargets" | "sourceCidrs">>
   ): void {
     const ts = nowIso();
     this.db
@@ -446,13 +452,13 @@ export class ConfigStore {
            slug, display_name, repo_url, template, lifecycle_mode, idle_timeout_minutes,
            daily_budget_usd, monthly_budget_usd, hourly_token_cap, daily_token_cap,
            aws_role_arn, aws_deploy_role_arn, allowed_upstreams,
-           browser_allowed_domains, browser_internal_targets, token_hash,
+           browser_allowed_domains, browser_internal_targets, source_cidrs, token_hash,
            status, branch, dirty_files, last_active_at, created_at, updated_at
          ) VALUES (
            @slug, @displayName, @repoUrl, @template, @lifecycleMode, @idleTimeoutMinutes,
            @dailyBudgetUsd, @monthlyBudgetUsd, @hourlyTokenCap, @dailyTokenCap,
            @awsRoleArn, @awsDeployRoleArn, @allowedUpstreams,
-           @browserAllowedDomains, @browserInternalTargets, @tokenHash,
+           @browserAllowedDomains, @browserInternalTargets, @sourceCidrs, @tokenHash,
            @status, @branch, @dirtyFiles, @lastActiveAt, @ts, @ts
          )
          ON CONFLICT(slug) DO UPDATE SET
@@ -470,6 +476,7 @@ export class ConfigStore {
            allowed_upstreams = @allowedUpstreams,
            browser_allowed_domains = @browserAllowedDomains,
            browser_internal_targets = @browserInternalTargets,
+           source_cidrs = @sourceCidrs,
            token_hash = COALESCE(@tokenHash, projects.token_hash),
            status = @status,
            branch = @branch,
@@ -481,6 +488,7 @@ export class ConfigStore {
         ...p,
         browserAllowedDomains: p.browserAllowedDomains ?? "",
         browserInternalTargets: p.browserInternalTargets ?? "",
+        sourceCidrs: p.sourceCidrs ?? "",
         ts,
       });
   }

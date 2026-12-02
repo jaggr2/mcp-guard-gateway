@@ -154,6 +154,37 @@ CREATE TABLE IF NOT EXISTS learnings (
   commit_ref     TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_learnings_ts ON learnings (ts);
+
+-- Temporal SSH access (Warden-issued certs + host scope rules) -----------------
+CREATE TABLE IF NOT EXISTS ssh_sessions (
+  id             TEXT PRIMARY KEY,      -- = approval_id / cert key-id
+  project        TEXT NOT NULL,
+  host           TEXT NOT NULL,
+  principal      TEXT NOT NULL,         -- 'dev-vm:<project>'
+  cert_serial    TEXT,
+  issued_at      TEXT NOT NULL,
+  valid_before   TEXT NOT NULL,
+  session_start  TEXT,
+  session_end    TEXT,
+  exit_code      INTEGER,
+  command_count  INTEGER,
+  summary        TEXT,                  -- short command summary from the recorder
+  transcript_ref TEXT,                  -- host-side path (/var/log/warden-ssh/<id>/...)
+  status         TEXT NOT NULL DEFAULT 'issued'  -- issued | started | ended | expired-unused
+);
+CREATE INDEX IF NOT EXISTS idx_ssh_sessions_issued ON ssh_sessions (issued_at);
+
+CREATE TABLE IF NOT EXISTS ssh_scope_rules (
+  id          TEXT PRIMARY KEY,
+  project     TEXT NOT NULL,
+  host        TEXT NOT NULL,
+  rule        TEXT NOT NULL,            -- command pattern, e.g. '/usr/bin/systemctl restart traefik*'
+  created_at  TEXT NOT NULL,
+  created_by  TEXT,                     -- approval id (scope_extend:...)
+  expires_at  TEXT,                     -- NULL = permanent until revoked
+  revoked_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_ssh_scope_project ON ssh_scope_rules (project, host);
 `;
 
 /**
@@ -178,6 +209,11 @@ const COLUMN_MIGRATIONS: { table: string; column: string; ddl: string }[] = [
     table: "projects",
     column: "browser_internal_targets",
     ddl: "ALTER TABLE projects ADD COLUMN browser_internal_targets TEXT NOT NULL DEFAULT ''",
+  },
+  {
+    table: "projects",
+    column: "source_cidrs",
+    ddl: "ALTER TABLE projects ADD COLUMN source_cidrs TEXT NOT NULL DEFAULT ''",
   },
 ];
 

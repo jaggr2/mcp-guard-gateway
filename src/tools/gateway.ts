@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { Deps } from "../deps";
 import type { CallToolResult, Tool } from "../types";
 import { errorResult, jsonResult } from "../types";
-import { checkApproval } from "../guards/hitl";
+import { checkApproval, startApproval } from "../guards/hitl";
 import { readMemoryFile, syncAgentMemory } from "../memory/files";
 import { processLearningProposal } from "../memory/learning";
 import { SecretBox } from "../secrets";
@@ -137,6 +137,46 @@ export const GATEWAY_TOOLS: Tool[] = [
       },
     },
   },
+  {
+    name: "warden_propose_scope",
+    description:
+      "Propose an extension (or reduction) of this project's SSH command scope on a host. Patterns are whitespace-separated command argv starting with '/'; only the final token may end in '*'. The proposal is gated by a human-in-the-loop approval; poll check_approval_status(approval_id) until it resolves, then the new scope takes effect within a few minutes on the host.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        host: { type: "string", description: "Target host (default derog-server)." },
+        add: {
+          type: "array",
+          items: { type: "string" },
+          description: "Command patterns to grant (e.g. '/usr/bin/systemctl restart traefik*').",
+        },
+        remove: {
+          type: "array",
+          items: { type: "string" },
+          description: "Command patterns to revoke.",
+        },
+        rationale: {
+          type: "string",
+          description: "Why this scope change is needed (human-read; fills the approval reason).",
+        },
+        expires_minutes: {
+          type: "number",
+          description: "Optional self-expiry in minutes for the added rules.",
+        },
+      },
+      required: ["rationale"],
+    },
+  },
+  {
+    name: "warden_scope_list",
+    description: "List the active SSH command scope for this project (expired and revoked rules excluded).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        host: { type: "string", description: "Target host (default derog-server)." },
+      },
+    },
+  },
 ];
 
 export const GATEWAY_TOOL_NAMES = new Set(GATEWAY_TOOLS.map((tool) => tool.name));
@@ -262,9 +302,92 @@ export async function callGatewayTool(
     case "warden_daily_briefing_context": {
       return buildDailyBriefingContext(deps, args);
     }
+    case "warden_propose_scope": {
+      return proposeScope(deps, args);
+    }
+    case "warden_scope_list": {
+      return listScope(deps, args);
+    }
     default:
       return errorResult(`Unknown gateway tool: ${name}`);
   }
+}
+
+/** Coerces an array-typed arg into a trimmed string list (drops non-strings). */
+function normalizePatterns(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item === "string") out.push(item.trim());
+  }
+  return out;
+}
+
+/** A scope pattern must be a non-empty, single-line, absolute command path. */
+function isValidPattern(pattern: string): boolean {
+  if (pattern.length === 0) return false;
+  if (pattern.includes("\n") || pattern.includes("\r")) return false;
+  if (!pattern.startsWith("/")) return false;
+  return true;
+}
+
+async function proposeScope(deps: Deps, args: Record<string, unknown>): Promise<CallToolResult> {
+  const project = deps.callerId;
+  const host = typeof args.host === "string" && args.host.trim() ? args.host.trim() : "derog-server";
+  const rationale = typeof args.rationale === "string" ? args.rationale.trim() : "";
+  if (!rationale) {
+    return errorResult('Missing required argument "rationale": why is this scope extension needed?');
+  }
+
+  const add = normalizePatterns(args.add);
+  const remove = normalizePatterns(args.remove);
+  if (add.length === 0 && remove.length === 0) {
+    return errorResult("Provide at least one command pattern in 'add' or 'remove'.");
+  }
+  for (const pattern of [...add, ...remove]) {
+    if (!isValidPattern(pattern)) {
+      return errorResult(
+        `Invalid scope pattern "${pattern}": must start with '/', contain no newlines, and be non-empty.`
+      );
+    }
+  }
+
+  const expiresMinutes =
+    typeof args.expires_minutes === "number" && args.expires_minutes > 0 ? args.expires_minutes : undefined;
+
+  // Diff against the project's current active rules (for the operator to review).
+  const active = await deps.store.listSshScopeRules(project, host);
+  const activePatterns = new Set(active.map((r) => r.rule));
+  const diff = {
+    added: add.filter((p) => !activePatterns.has(p)),
+    removed: remove.filter((p) => activePatterns.has(p)),
+  };
+
+  const tool = `scope_extend:${host}:${project}`;
+  const started = await startApproval(
+    deps,
+    tool,
+    { host, add, remove, expires_minutes: expiresMinutes, diff },
+    rationale,
+    { enabled: true, guard: "hitl", timeout_action: "deny", ttl_minutes: 30 }
+  );
+  return jsonResult({
+    approval_id: started.approval_id,
+    status: "pending",
+    hint: "Call check_approval_status(approval_id) until it resolves.",
+  });
+}
+
+async function listScope(deps: Deps, args: Record<string, unknown>): Promise<CallToolResult> {
+  const project = deps.callerId;
+  const host = typeof args.host === "string" && args.host.trim() ? args.host.trim() : "derog-server";
+  const rules = await deps.store.listSshScopeRules(project, host);
+  return jsonResult({
+    project,
+    host,
+    updated_at: rules.length > 0 ? rules[rules.length - 1].created_at : new Date().toISOString(),
+    rules: rules.map((r) => ({ id: r.id, pattern: r.rule, expires_at: r.expires_at })),
+  });
 }
 
 const PLACEHOLDER_CALENDAR_RE =

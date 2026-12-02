@@ -62,6 +62,40 @@ export interface AuditFilter {
   limit?: number;
 }
 
+export interface SshSessionFilter {
+  since?: string;
+  project?: string;
+  limit?: number;
+}
+
+export interface SshSessionRow {
+  id: string;
+  project: string;
+  host: string;
+  principal: string;
+  cert_serial: string | null;
+  issued_at: string;
+  valid_before: string;
+  session_start: string | null;
+  session_end: string | null;
+  exit_code: number | null;
+  command_count: number | null;
+  summary: string | null;
+  transcript_ref: string | null;
+  status: string;
+}
+
+export interface SshScopeRuleRow {
+  id: string;
+  project: string;
+  host: string;
+  rule: string;
+  created_at: string;
+  created_by: string | null;
+  expires_at: string | null;
+  revoked_at: string | null;
+}
+
 export interface SetApprovalStatusOptions {
   hermesUserId?: string;
   result?: string;
@@ -99,4 +133,15 @@ export interface Store {
   /** Records the Hermes conversation key of the approval card. */
   setApprovalHermesKey(id: string, messageKey: string): Promise<void>;
   listApprovals(status?: ApprovalStatus): Promise<ApprovalRow[]>;
+
+  // Temporal SSH access (cert sessions + host scope rules) ---------------------
+  insertSshSession(row: SshSessionRow): Promise<void>;
+  getSshSession(id: string): Promise<SshSessionRow | undefined>;
+  updateSshSession(id: string, patch: Partial<SshSessionRow>): Promise<void>;
+  listSshSessions(filter?: SshSessionFilter): Promise<SshSessionRow[]>;
+
+  insertSshScopeRule(row: SshScopeRuleRow): Promise<void>;
+  /** Active rules only (revoked_at IS NULL and not yet expired). */
+  listSshScopeRules(project: string, host?: string): Promise<SshScopeRuleRow[]>;
+  revokeSshScopeRules(project: string, host: string, rules: string[]): Promise<void>;
 }

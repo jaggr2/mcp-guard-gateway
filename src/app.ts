@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import type Database from "better-sqlite3";
 import { readFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
@@ -19,6 +20,7 @@ import { ConfigStore } from "./store/config";
 import { SecretBox } from "./secrets";
 import { handleLlmProxy } from "./llm/proxy";
 import { handleAwsCredsBroker, handleGitCredsBroker } from "./brokers/credentials";
+import { handleSshCredsBroker, resolveSshCaPath } from "./brokers/ssh";
 import {
   extractSandboxCookie,
   extractSandboxSlugFromHost,
@@ -92,7 +94,7 @@ export function createApp(env: Record<string, string | undefined>): Hono {
     // 0. Machine endpoints (MCP, LLM proxy, credential brokers) are host-independent —
     //    never swallow them into the sandbox reverse proxy. Note: `/api/*` is NOT
     //    exempted because OpenCode Web's own API lives there and must stay proxied.
-    const machineEndpoint = /^\/(mcp|llm\/|aws-creds|git-creds|healthz|\.well-known\/)/.test(c.req.path);
+    const machineEndpoint = /^\/(mcp|llm\/|aws-creds|git-creds|ssh-creds|healthz|\.well-known\/)/.test(c.req.path);
     if (machineEndpoint) {
       await next();
       return;
@@ -202,11 +204,24 @@ export function createApp(env: Record<string, string | undefined>): Hono {
     return handleLlmProxy(c.req.raw, provider, subpath, config, configStore, secrets, notifier);
   });
 
-  // Zero-Secret Sandbox Credential Brokers (/aws-creds, /git-creds) ----------
+  // Zero-Secret Sandbox Credential Brokers (/aws-creds, /git-creds, /ssh-creds)
   app.get("/aws-creds", async (c) =>
     handleAwsCredsBroker(c.req.raw, configStore, baseDeps.store, secrets, notifier)
   );
   app.get("/git-creds", async (c) => handleGitCredsBroker(c.req.raw, configStore, secrets));
+  app.get("/ssh-creds", async (c) =>
+    handleSshCredsBroker(c.req.raw, configStore, baseDeps.store, secrets, notifier)
+  );
+
+  // Open SSH CA public key (consumed by the host sshd TrustedUserCAKeys setup).
+  app.get("/api/ssh-ca.pub", (c) => {
+    const caPath = resolveSshCaPath(configStore);
+    try {
+      return c.text(readFileSync(`${caPath}.pub`, "utf8").trim());
+    } catch {
+      return c.json({ error: "SSH CA public key not found" }, 404);
+    }
+  });
 
   // Admin API ----------------------------------------------------------------
   registerApi(app, config, db, notifier);

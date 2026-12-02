@@ -48,6 +48,7 @@ FROM node:24-bookworm
 
 # Browser runtime (same package set as the former standalone browser image).
 RUN apt-get update && apt-get install -y --no-install-recommends \
+      openssh-client \
       xvfb \
       openbox \
       x11vnc \

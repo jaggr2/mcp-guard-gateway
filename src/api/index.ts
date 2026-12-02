@@ -19,8 +19,10 @@ import {
   type LifecycleMode,
   type ProjectTemplate,
 } from "../store/config";
+import type { SshSessionRow } from "../store/types";
 import { SecretBox } from "../secrets";
 import { authenticateAdmin, isAdmin, isOperator, type AuthContext } from "../auth/middleware";
+import { recordAudit } from "../guards/reason";
 import { isTrustedPeer, normalizeAddr } from "../auth/peer";
 import { getConnInfo } from "@hono/node-server/conninfo";
 import type { Context } from "hono";
@@ -828,6 +830,122 @@ h1{margin:0 0 .5rem;font-size:1.4rem}p{color:#8b949e;margin:.3rem 0;font-size:.9
     return c.html(html);
   });
 
+  // Temporal SSH access (sessions, scope, exec reporting) ---------------------
+  api.get("/ssh-sessions", anyAuth, async (c) => {
+    const url = new URL(c.req.url);
+    const deps = buildDeps(config, db, c.get("auth").callerId, c.get("auth").groups, notifier);
+    const rows = await deps.store.listSshSessions({
+      since: url.searchParams.get("since") ?? undefined,
+      project: url.searchParams.get("project") ?? undefined,
+      limit: Number(url.searchParams.get("limit") ?? 100),
+    });
+    return c.json({ sessions: rows });
+  });
+
+  api.post("/ssh-sessions/:id/report", anyAuth, async (c) => {
+    const id = c.req.param("id");
+    const body = (await c.req.json().catch(() => null)) as {
+      session_start?: string;
+      session_end?: string;
+      exit_code?: number;
+      command_count?: number;
+      summary?: string;
+      transcript_ref?: string;
+    } | null;
+    if (!body) return c.json({ error: "invalid body" }, 400);
+
+    const deps = buildDeps(config, db, c.get("auth").callerId, c.get("auth").groups, notifier);
+    const row = await deps.store.getSshSession(id);
+    if (!row) return c.json({ error: "not found" }, 404);
+
+    const patch: Partial<SshSessionRow> = {};
+    if (typeof body.session_start === "string") patch.session_start = body.session_start;
+    if (typeof body.session_end === "string") patch.session_end = body.session_end;
+    if (typeof body.exit_code === "number") patch.exit_code = body.exit_code;
+    if (typeof body.command_count === "number") patch.command_count = body.command_count;
+    if (typeof body.summary === "string") patch.summary = body.summary;
+    if (typeof body.transcript_ref === "string") patch.transcript_ref = body.transcript_ref;
+
+    // issued → started → ended
+    if (patch.session_end) {
+      patch.status = "ended";
+    } else if (patch.session_start && row.status === "issued") {
+      patch.status = "started";
+    }
+
+    await deps.store.updateSshSession(id, patch);
+    const updated = await deps.store.getSshSession(id);
+
+    if (patch.status === "started") {
+      void deps.hermes.notify(
+        `🔓 SSH session started — project '${row.project}' on ${row.host} (approval ${row.id})`
+      );
+    } else if (patch.status === "ended" && row.status !== "ended") {
+      void deps.hermes.notify(
+        `🔓 SSH session closed — project '${row.project}' on ${row.host} (approval ${row.id}, ${
+          updated?.command_count ?? 0
+        } commands, exit ${updated?.exit_code ?? "?"})`
+      );
+    }
+
+    return c.json({ ok: true, session: updated });
+  });
+
+  api.post("/ssh-sessions/exec", anyAuth, async (c) => {
+    const body = (await c.req.json().catch(() => null)) as {
+      project?: string;
+      approval_id?: string;
+      argv?: string[];
+      allowed?: boolean;
+    } | null;
+    if (!body || typeof body.project !== "string" || !Array.isArray(body.argv)) {
+      return c.json({ error: "project and argv are required" }, 400);
+    }
+    const deps = buildDeps(config, db, c.get("auth").callerId, c.get("auth").groups, notifier);
+    const allowed = body.allowed !== false;
+    await recordAudit(
+      { store: deps.store, callerId: body.project },
+      `ssh_exec:${body.project}`,
+      { argv: body.argv, approval_id: body.approval_id ?? null },
+      undefined,
+      "auto-audited",
+      { upstreamStatus: allowed ? "ok" : "scope violation" }
+    );
+    if (!allowed) {
+      void deps.hermes.notify(`⛔ scope violation from project ${body.project}: ${body.argv.join(" ")}`);
+    }
+    return c.json({ ok: true, allowed });
+  });
+
+  api.get("/ssh-scope/:project", anyAuth, async (c) => {
+    const project = c.req.param("project");
+    const deps = buildDeps(config, db, c.get("auth").callerId, c.get("auth").groups, notifier);
+    const rules = await deps.store.listSshScopeRules(project);
+    return c.json({
+      project,
+      updated_at: rules.length > 0 ? rules[rules.length - 1].created_at : new Date().toISOString(),
+      rules: rules.map((r) => ({ id: r.id, pattern: r.rule, expires_at: r.expires_at })),
+    });
+  });
+
+  // Long-term export (lakehouse ingest; IC-4) ---------------------------------
+  api.get("/export/:table", anyAuth, async (c) => {
+    const table = c.req.param("table");
+    const spec = EXPORT_TABLES[table];
+    if (!spec) return c.json({ error: `unsupported table '${table}'` }, 400);
+    const url = new URL(c.req.url);
+    const since = url.searchParams.get("since") ?? undefined;
+    const limit = Number(url.searchParams.get("limit") ?? 100);
+    const rows = since
+      ? db
+          .prepare(`SELECT * FROM ${table} WHERE ${spec.tsColumn} >= ? ORDER BY ${spec.tsColumn} ASC LIMIT ?`)
+          .all(since, limit)
+      : db.prepare(`SELECT * FROM ${table} ORDER BY ${spec.tsColumn} ASC LIMIT ?`).all(limit);
+    const nextSince =
+      rows.length > 0 ? String((rows[rows.length - 1] as Record<string, unknown>)[spec.tsColumn]) : (since ?? "");
+    return c.json({ rows, next_since: nextSince });
+  });
+
   // clients (machine auth tokens) ---------------------------------------------
   api.get("/clients", anyAuth, (c) => {
     return c.json({
@@ -946,3 +1064,13 @@ h1{margin:0 0 .5rem;font-size:1.4rem}p{color:#8b949e;margin:.3rem 0;font-size:.9
 function listSettings(configStore: ConfigStore): Record<string, string> {
   return Object.fromEntries(configStore.listSettings().map(({ key, value }) => [key, value]));
 }
+
+/** Export whitelist: table name → the ascending timestamp column used for pagination. */
+const EXPORT_TABLES: Record<string, { tsColumn: string }> = {
+  audit: { tsColumn: "ts" },
+  approvals: { tsColumn: "created_at" },
+  ssh_sessions: { tsColumn: "issued_at" },
+  ssh_scope_rules: { tsColumn: "created_at" },
+  llm_usage: { tsColumn: "ts" },
+  learnings: { tsColumn: "ts" },
+};

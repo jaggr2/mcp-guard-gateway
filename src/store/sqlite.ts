@@ -6,6 +6,9 @@ import type {
   NewApprovalRow,
   NewAuditRow,
   SetApprovalStatusOptions,
+  SshScopeRuleRow,
+  SshSessionFilter,
+  SshSessionRow,
   Store,
 } from "./types";
 
@@ -41,6 +44,38 @@ function rowToAudit(row: Record<string, unknown>): AuditRow {
     approved_by: row.approved_by == null ? null : String(row.approved_by),
     upstream_status: row.upstream_status == null ? null : String(row.upstream_status),
     expires_at: row.expires_at == null ? null : String(row.expires_at),
+  };
+}
+
+function rowToSshSession(row: Record<string, unknown>): SshSessionRow {
+  return {
+    id: String(row.id),
+    project: String(row.project),
+    host: String(row.host),
+    principal: String(row.principal),
+    cert_serial: row.cert_serial == null ? null : String(row.cert_serial),
+    issued_at: String(row.issued_at),
+    valid_before: String(row.valid_before),
+    session_start: row.session_start == null ? null : String(row.session_start),
+    session_end: row.session_end == null ? null : String(row.session_end),
+    exit_code: row.exit_code == null ? null : Number(row.exit_code),
+    command_count: row.command_count == null ? null : Number(row.command_count),
+    summary: row.summary == null ? null : String(row.summary),
+    transcript_ref: row.transcript_ref == null ? null : String(row.transcript_ref),
+    status: String(row.status),
+  };
+}
+
+function rowToSshScopeRule(row: Record<string, unknown>): SshScopeRuleRow {
+  return {
+    id: String(row.id),
+    project: String(row.project),
+    host: String(row.host),
+    rule: String(row.rule),
+    created_at: String(row.created_at),
+    created_by: row.created_by == null ? null : String(row.created_by),
+    expires_at: row.expires_at == null ? null : String(row.expires_at),
+    revoked_at: row.revoked_at == null ? null : String(row.revoked_at),
   };
 }
 
@@ -170,5 +205,147 @@ export class SqliteStore implements Store {
             .all()
     ) as Record<string, unknown>[];
     return Promise.resolve(rows.map(rowToApproval));
+  }
+
+  // SSH sessions ----------------------------------------------------------------
+  insertSshSession(row: SshSessionRow): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO ssh_sessions (
+           id, project, host, principal, cert_serial, issued_at, valid_before,
+           session_start, session_end, exit_code, command_count, summary, transcript_ref, status
+         ) VALUES (
+           @id, @project, @host, @principal, @certSerial, @issuedAt, @validBefore,
+           @sessionStart, @sessionEnd, @exitCode, @commandCount, @summary, @transcriptRef, @status
+         )
+         ON CONFLICT(id) DO UPDATE SET
+           project = @project, host = @host, principal = @principal, cert_serial = @certSerial,
+           issued_at = @issuedAt, valid_before = @validBefore,
+           session_start = @sessionStart, session_end = @sessionEnd, exit_code = @exitCode,
+           command_count = @commandCount, summary = @summary, transcript_ref = @transcriptRef,
+           status = @status`
+      )
+      .run({
+        id: row.id,
+        project: row.project,
+        host: row.host,
+        principal: row.principal,
+        certSerial: row.cert_serial,
+        issuedAt: row.issued_at,
+        validBefore: row.valid_before,
+        sessionStart: row.session_start,
+        sessionEnd: row.session_end,
+        exitCode: row.exit_code,
+        commandCount: row.command_count,
+        summary: row.summary,
+        transcriptRef: row.transcript_ref,
+        status: row.status,
+      });
+    return Promise.resolve();
+  }
+
+  getSshSession(id: string): Promise<SshSessionRow | undefined> {
+    const row = this.db.prepare("SELECT * FROM ssh_sessions WHERE id = ?").get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return Promise.resolve(row ? rowToSshSession(row) : undefined);
+  }
+
+  updateSshSession(id: string, patch: Partial<SshSessionRow>): Promise<void> {
+    const columns: Record<string, string> = {
+      project: "project",
+      host: "host",
+      principal: "principal",
+      cert_serial: "cert_serial",
+      issued_at: "issued_at",
+      valid_before: "valid_before",
+      session_start: "session_start",
+      session_end: "session_end",
+      exit_code: "exit_code",
+      command_count: "command_count",
+      summary: "summary",
+      transcript_ref: "transcript_ref",
+      status: "status",
+    };
+    const sets: string[] = [];
+    const params: unknown[] = [];
+    for (const [key, col] of Object.entries(columns)) {
+      const value = patch[key as keyof SshSessionRow];
+      if (value !== undefined) {
+        sets.push(`${col} = ?`);
+        params.push(value);
+      }
+    }
+    if (sets.length === 0) return Promise.resolve();
+    params.push(id);
+    this.db.prepare(`UPDATE ssh_sessions SET ${sets.join(", ")} WHERE id = ?`).run(...params);
+    return Promise.resolve();
+  }
+
+  listSshSessions(filter: SshSessionFilter = {}): Promise<SshSessionRow[]> {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (filter.since !== undefined) {
+      clauses.push("issued_at >= ?");
+      params.push(filter.since);
+    }
+    if (filter.project !== undefined) {
+      clauses.push("project = ?");
+      params.push(filter.project);
+    }
+    const where = clauses.length > 0 ? ` WHERE ${clauses.join(" AND ")}` : "";
+    const limit = filter.limit ?? 100;
+    const rows = this.db
+      .prepare(`SELECT * FROM ssh_sessions${where} ORDER BY issued_at DESC LIMIT ?`)
+      .all(...params, limit) as Record<string, unknown>[];
+    return Promise.resolve(rows.map(rowToSshSession));
+  }
+
+  // SSH scope rules -------------------------------------------------------------
+  insertSshScopeRule(row: SshScopeRuleRow): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO ssh_scope_rules (id, project, host, rule, created_at, created_by, expires_at, revoked_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(row.id, row.project, row.host, row.rule, row.created_at, row.created_by, row.expires_at, row.revoked_at);
+    return Promise.resolve();
+  }
+
+  listSshScopeRules(project: string, host?: string): Promise<SshScopeRuleRow[]> {
+    const now = new Date().toISOString();
+    const rows = (
+      host
+        ? this.db
+            .prepare(
+              `SELECT * FROM ssh_scope_rules
+               WHERE project = ? AND host = ? AND revoked_at IS NULL
+                 AND (expires_at IS NULL OR expires_at > ?)
+               ORDER BY created_at ASC`
+            )
+            .all(project, host, now)
+        : this.db
+            .prepare(
+              `SELECT * FROM ssh_scope_rules
+               WHERE project = ? AND revoked_at IS NULL
+                 AND (expires_at IS NULL OR expires_at > ?)
+               ORDER BY created_at ASC`
+            )
+            .all(project, now)
+    ) as Record<string, unknown>[];
+    return Promise.resolve(rows.map(rowToSshScopeRule));
+  }
+
+  revokeSshScopeRules(project: string, host: string, rules: string[]): Promise<void> {
+    if (rules.length === 0) return Promise.resolve();
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(
+      `UPDATE ssh_scope_rules SET revoked_at = ?
+       WHERE project = ? AND host = ? AND rule = ? AND revoked_at IS NULL`
+    );
+    this.db.transaction(() => {
+      for (const rule of rules) stmt.run(now, project, host, rule);
+    })();
+    return Promise.resolve();
   }
 }

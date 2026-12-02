@@ -151,6 +151,19 @@ async function runApproved(deps: Deps, row: ApprovalRow): Promise<CallToolResult
     return pendingResult(row.id);
   }
 
+  // Broker-effect approvals resolve without an upstream call — the credential
+  // broker or gateway tool performs its own effect (credentials.ts, ssh.ts,
+  // scope extension). Return the resolved status; the agent polls the broker
+  // or re-issues its request rather than us calling a (nonexistent) upstream.
+  if (/^(ssh_access|aws_cdk_deploy):/.test(row.tool)) {
+    const result = jsonResult({ status: "approved", approval_id: row.id, tool: row.tool });
+    await deps.store.setApprovalResult(row.id, JSON.stringify(result));
+    return result;
+  }
+  if (/^scope_extend:/.test(row.tool)) {
+    return applyScopeExtension(deps, row);
+  }
+
   let result: CallToolResult;
   try {
     const client = deps.registry.get(row.tool.split("_")[0]);
@@ -170,6 +183,65 @@ async function runApproved(deps: Deps, row: ApprovalRow): Promise<CallToolResult
     upstreamStatus: summarize(result),
     expiresAt: row.expires_at,
   });
+  return result;
+}
+
+/**
+ * Applies a `scope_extend:<host>:<project>` approval's effect: adds the `add[]`
+ * command patterns to `ssh_scope_rules` and revokes the `remove[]` ones. The
+ * claim guard in `runApproved` makes this run exactly once per approval.
+ */
+async function applyScopeExtension(deps: Deps, row: ApprovalRow): Promise<CallToolResult> {
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(row.args) as Record<string, unknown>;
+  } catch {
+    parsed = {};
+  }
+  const project = deps.callerId;
+  const host = typeof parsed.host === "string" && parsed.host.trim() ? parsed.host.trim() : "derog-server";
+  const add = Array.isArray(parsed.add) ? parsed.add.filter((p): p is string => typeof p === "string") : [];
+  const remove = Array.isArray(parsed.remove)
+    ? parsed.remove.filter((p): p is string => typeof p === "string")
+    : [];
+  const expiresMinutes =
+    typeof parsed.expires_minutes === "number" && parsed.expires_minutes > 0
+      ? parsed.expires_minutes
+      : undefined;
+  const now = new Date().toISOString();
+  const expiresAt = expiresMinutes ? new Date(Date.now() + expiresMinutes * 60_000).toISOString() : null;
+
+  const added: string[] = [];
+  for (const rule of add) {
+    await deps.store.insertSshScopeRule({
+      id: crypto.randomUUID(),
+      project,
+      host,
+      rule,
+      created_at: now,
+      created_by: row.id,
+      expires_at: expiresAt,
+      revoked_at: null,
+    });
+    added.push(rule);
+  }
+
+  const removed = remove.slice();
+  if (removed.length > 0) {
+    await deps.store.revokeSshScopeRules(project, host, removed);
+  }
+
+  const result = jsonResult({ ok: true, applied: { added, removed } });
+  await deps.store.setApprovalResult(row.id, JSON.stringify(result));
+
+  await recordAudit({ store: deps.store, callerId: deps.callerId }, row.tool, parsed, row.reason, "approved", {
+    approvedBy: row.hermes_user_id,
+    upstreamStatus: "ok",
+    expiresAt,
+  });
+  const patterns = added.length > 0 ? added.join(", ") : `removed ${removed.join(", ")}`;
+  void deps.hermes.notify(`🔐 scope extended for project ${project} on ${host}: ${patterns}`);
+
   return result;
 }
 

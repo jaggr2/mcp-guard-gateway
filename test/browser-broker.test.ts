@@ -22,6 +22,7 @@ function project(browserAllowedDomains = "", browserInternalTargets = ""): Proje
     allowedUpstreams: "github,aws,playwright,devtools",
     browserAllowedDomains,
     browserInternalTargets,
+    sourceCidrs: "",
     tokenHash: null,
     status: "running",
     branch: "main",
