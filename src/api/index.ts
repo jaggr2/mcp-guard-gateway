@@ -845,6 +845,7 @@ h1{margin:0 0 .5rem;font-size:1.4rem}p{color:#8b949e;margin:.3rem 0;font-size:.9
   api.post("/ssh-sessions/:id/report", anyAuth, async (c) => {
     const id = c.req.param("id");
     const body = (await c.req.json().catch(() => null)) as {
+      project?: string;
       session_start?: string;
       session_end?: string;
       exit_code?: number;
@@ -857,6 +858,12 @@ h1{margin:0 0 .5rem;font-size:1.4rem}p{color:#8b949e;margin:.3rem 0;font-size:.9
     const deps = buildDeps(config, db, c.get("auth").callerId, c.get("auth").groups, notifier);
     const row = await deps.store.getSshSession(id);
     if (!row) return c.json({ error: "not found" }, 404);
+
+    // A spoofed WARDEN_APPROVAL_ID (session env) can attribute a report to the
+    // wrong project. Flag it but never drop the data — losing data is worse.
+    const claimedProject =
+      typeof body.project === "string" && body.project.trim() ? body.project.trim() : undefined;
+    const attributionMismatch = claimedProject !== undefined && claimedProject !== row.project;
 
     const patch: Partial<SshSessionRow> = {};
     if (typeof body.session_start === "string") patch.session_start = body.session_start;
@@ -888,7 +895,25 @@ h1{margin:0 0 .5rem;font-size:1.4rem}p{color:#8b949e;margin:.3rem 0;font-size:.9
       );
     }
 
-    return c.json({ ok: true, session: updated });
+    if (attributionMismatch) {
+      await recordAudit(
+        { store: deps.store, callerId: claimedProject },
+        `ssh_report:${row.project}`,
+        { approval_id: id, claimed_project: claimedProject },
+        undefined,
+        "auto-audited",
+        { upstreamStatus: "attribution mismatch" }
+      );
+      void deps.hermes.notify(
+        `⚠️ attribution mismatch: project ${claimedProject} reported approval ${id} owned by project ${row.project}`
+      );
+    }
+
+    return c.json({
+      ok: true,
+      session: updated,
+      ...(attributionMismatch ? { warning: "attribution mismatch" } : {}),
+    });
   });
 
   api.post("/ssh-sessions/exec", anyAuth, async (c) => {
@@ -903,18 +928,48 @@ h1{margin:0 0 .5rem;font-size:1.4rem}p{color:#8b949e;margin:.3rem 0;font-size:.9
     }
     const deps = buildDeps(config, db, c.get("auth").callerId, c.get("auth").groups, notifier);
     const allowed = body.allowed !== false;
+    const approvalId =
+      typeof body.approval_id === "string" && body.approval_id.trim() ? body.approval_id.trim() : undefined;
+
+    // Attribution check: a spoofed WARDEN_APPROVAL_ID can claim an approval that
+    // belongs to a different project. Unknown ids are treated as out-of-band and
+    // recorded quietly; only a real id owned by another project is flagged.
+    let attributionMismatch = false;
+    let ownerProject: string | undefined;
+    if (approvalId) {
+      const session = await deps.store.getSshSession(approvalId);
+      if (session && session.project !== body.project) {
+        attributionMismatch = true;
+        ownerProject = session.project;
+      }
+    }
+
+    const upstreamStatus = attributionMismatch
+      ? "attribution mismatch"
+      : allowed
+        ? "ok"
+        : "scope violation";
     await recordAudit(
       { store: deps.store, callerId: body.project },
       `ssh_exec:${body.project}`,
       { argv: body.argv, approval_id: body.approval_id ?? null },
       undefined,
       "auto-audited",
-      { upstreamStatus: allowed ? "ok" : "scope violation" }
+      { upstreamStatus }
     );
+    if (attributionMismatch) {
+      void deps.hermes.notify(
+        `⚠️ attribution mismatch: project ${body.project} reported approval ${approvalId} owned by project ${ownerProject}`
+      );
+    }
     if (!allowed) {
       void deps.hermes.notify(`⛔ scope violation from project ${body.project}: ${body.argv.join(" ")}`);
     }
-    return c.json({ ok: true, allowed });
+    return c.json({
+      ok: true,
+      allowed,
+      ...(attributionMismatch ? { warning: "attribution mismatch" } : {}),
+    });
   });
 
   api.get("/ssh-scope/:project", anyAuth, async (c) => {

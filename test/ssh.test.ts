@@ -1,8 +1,12 @@
 import { createHash } from "node:crypto";
+import { Hono } from "hono";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { registerApi } from "../src/api";
 import { handleSshCredsBroker } from "../src/brokers/ssh";
+import { openDatabase } from "../src/db/connection";
 import { SecretBox } from "../src/secrets";
-import { makeDeps, type TestDeps } from "./helpers";
+import { SqliteStore } from "../src/store/sqlite";
+import { FakeHermes, makeDeps, testConfig, trustedEnv, type TestDeps } from "./helpers";
 
 const mocks = vi.hoisted(() => ({
   calls: [] as { cmd: string; argv: string[] }[],
@@ -10,9 +14,13 @@ const mocks = vi.hoisted(() => ({
 
 // Fake `ssh-keygen`: records invocations and, for the signing call, writes the
 // cert artifact to `<pubkey-file>-cert.pub` exactly where the broker reads it.
-vi.mock("node:child_process", async () => {
+// Spread the original module so other `node:child_process` consumers
+// (e.g. sandboxes/proxy.ts's `promisify(execFile)`) stay intact.
+vi.mock("node:child_process", async (importOriginal) => {
   const fs = await import("node:fs");
+  const actual = await importOriginal<typeof import("node:child_process")>();
   return {
+    ...actual,
     execFileSync: (cmd: string, argv: string[], _opts?: unknown): string => {
       mocks.calls.push({ cmd, argv });
       if (cmd === "ssh-keygen" && argv.includes("-s")) {
@@ -221,5 +229,129 @@ describe("handleSshCredsBroker", () => {
     expect(res.status).toBe(200);
     const signCall = mocks.calls.find((c) => c.argv.includes("-s"));
     expect(signCall!.argv.some((a) => a.startsWith("source-address="))).toBe(false);
+  });
+});
+
+describe("attribution mismatch on report endpoints", () => {
+  function setup() {
+    const cfg = testConfig();
+    const db = openDatabase(cfg.dbPath);
+    const store = new SqliteStore(db);
+    const hermes = new FakeHermes();
+    const app = new Hono();
+    registerApi(app, cfg, db, hermes);
+    return { store, hermes, app };
+  }
+
+  async function seedSession(store: SqliteStore, id: string, project: string): Promise<void> {
+    await store.insertSshSession({
+      id,
+      project,
+      host: "derog-server",
+      principal: `dev-vm:${project}`,
+      cert_serial: null,
+      issued_at: new Date().toISOString(),
+      valid_before: new Date(Date.now() + 20 * 60_000).toISOString(),
+      session_start: null,
+      session_end: null,
+      exit_code: null,
+      command_count: null,
+      summary: null,
+      transcript_ref: null,
+      status: "issued",
+    });
+  }
+
+  const recorderHeaders = {
+    "Content-Type": "application/json",
+    "Remote-Email": "recorder@jaggi.xyz",
+    "Remote-Groups": "operators",
+  };
+
+  it("flags but records a report whose approval id belongs to another project", async () => {
+    const { store, hermes, app } = setup();
+    await seedSession(store, "apr_devvm", "dev-vm");
+
+    const res = await app.request(
+      "https://warden.jaggi.xyz/api/ssh-sessions/apr_devvm/report",
+      {
+        method: "POST",
+        headers: recorderHeaders,
+        body: JSON.stringify({
+          project: "other-proj",
+          session_end: new Date().toISOString(),
+          exit_code: 0,
+          command_count: 3,
+        }),
+      },
+      trustedEnv()
+    );
+    expect(res.status).toBe(200); // never rejected
+    const body = (await res.json()) as { warning?: string; session: { status: string; exit_code: number } };
+    expect(body.warning).toBe("attribution mismatch");
+    expect(body.session.status).toBe("ended"); // data still recorded
+    expect(body.session.exit_code).toBe(0);
+
+    expect(hermes.notifications.some((n) => n.includes("attribution mismatch"))).toBe(true);
+    expect(hermes.notifications.some((n) => n.includes("owned by project dev-vm"))).toBe(true);
+
+    const audits = await store.queryAudit({ tool: "ssh_report:dev-vm" });
+    expect(audits).toHaveLength(1);
+    expect(audits[0].upstream_status).toBe("attribution mismatch");
+  });
+
+  it("flags but records an exec whose approval id belongs to another project", async () => {
+    const { store, hermes, app } = setup();
+    await seedSession(store, "apr_devvm", "dev-vm");
+
+    const res = await app.request(
+      "https://warden.jaggi.xyz/api/ssh-sessions/exec",
+      {
+        method: "POST",
+        headers: recorderHeaders,
+        body: JSON.stringify({
+          project: "other-proj",
+          approval_id: "apr_devvm",
+          argv: ["/usr/bin/systemctl", "restart", "traefik"],
+          allowed: true,
+        }),
+      },
+      trustedEnv()
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { warning?: string };
+    expect(body.warning).toBe("attribution mismatch");
+    expect(hermes.notifications.some((n) => n.includes("attribution mismatch"))).toBe(true);
+
+    const audits = await store.queryAudit({ tool: "ssh_exec:other-proj" });
+    expect(audits).toHaveLength(1);
+    expect(audits[0].upstream_status).toBe("attribution mismatch");
+  });
+
+  it("records an unknown approval id quietly (no mismatch warning)", async () => {
+    const { store, hermes, app } = setup();
+
+    const res = await app.request(
+      "https://warden.jaggi.xyz/api/ssh-sessions/exec",
+      {
+        method: "POST",
+        headers: recorderHeaders,
+        body: JSON.stringify({
+          project: "dev-vm",
+          approval_id: "apr_unknown",
+          argv: ["/usr/bin/ls"],
+          allowed: true,
+        }),
+      },
+      trustedEnv()
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { warning?: string };
+    expect(body.warning).toBeUndefined();
+    expect(hermes.notifications.some((n) => n.includes("attribution mismatch"))).toBe(false);
+
+    const audits = await store.queryAudit({ tool: "ssh_exec:dev-vm" });
+    expect(audits).toHaveLength(1);
+    expect(audits[0].upstream_status).toBe("ok");
   });
 });
