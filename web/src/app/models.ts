@@ -206,6 +206,40 @@ export interface StatusInfo {
   };
 }
 
+// Temporal SSH access (Warden-issued certs + rendered host scope) ------------
+export type SshSessionStatus = 'issued' | 'started' | 'ended' | 'expired-unused';
+
+export interface SshSession {
+  /** Approval id / cert key-id — correlates cert, audit row and transcript. */
+  id: string;
+  project: string;
+  host: string;
+  principal: string;
+  cert_serial: string | null;
+  issued_at: string;
+  valid_before: string;
+  session_start: string | null;
+  session_end: string | null;
+  exit_code: number | null;
+  command_count: number | null;
+  summary: string | null;
+  /** Host-side path (`/var/log/warden-ssh/<id>-<ts>/`); raw transcripts stay there. */
+  transcript_ref: string | null;
+  status: SshSessionStatus | string;
+}
+
+export interface SshScopeRule {
+  id: string;
+  pattern: string;
+  expires_at: string | null;
+}
+
+export interface SshScope {
+  project: string;
+  updated_at: string;
+  rules: SshScopeRule[];
+}
+
 // Browser Broker (agent-driven Chromium sessions) ----------------------------
 export type BrowserSessionState = 'stopped' | 'booting' | 'ready' | 'error';
 export type BrowserSessionMode = 'agent' | 'operator';

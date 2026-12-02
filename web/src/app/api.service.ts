@@ -13,6 +13,8 @@ import type {
   SandboxEntry,
   SkillCheckResult,
   SkillSource,
+  SshScope,
+  SshSession,
   StatusInfo,
   ToolEntry,
   Upstream,
@@ -190,6 +192,19 @@ export class ApiService {
 
   resolveApproval(id: string, action: 'approve' | 'deny') {
     return this.request<{ ok: boolean }>('POST', `/approvals/${id}/resolve`, { action });
+  }
+
+  // Temporal SSH access (cert sessions + rendered host scope) -----------------
+  sshSessions(params: { since?: string; project?: string; limit?: number } = {}) {
+    const q = new URLSearchParams();
+    if (params.since) q.set('since', params.since);
+    if (params.project) q.set('project', params.project);
+    if (params.limit) q.set('limit', String(params.limit));
+    return this.request<{ sessions: SshSession[] }>('GET', `/ssh-sessions?${q.toString()}`);
+  }
+
+  sshScope(project: string) {
+    return this.request<SshScope>('GET', `/ssh-scope/${encodeURIComponent(project)}`);
   }
 
   audit(params: { tool?: string; limit?: number }) {

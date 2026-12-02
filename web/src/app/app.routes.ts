@@ -8,6 +8,7 @@ import { EditorComponent } from './editor.component';
 import { SkillUpdatesComponent } from './skill-updates.component';
 import { UpstreamsComponent } from './upstreams.component';
 import { ApprovalsComponent } from './approvals.component';
+import { SshAccessComponent } from './ssh-access.component';
 import { AuditComponent } from './audit.component';
 import { ClientsComponent } from './clients.component';
 import { SettingsComponent } from './settings.component';
@@ -24,6 +25,7 @@ export const routes: Routes = [
   { path: 'architecture', component: ArchitectureComponent },
   { path: 'upstreams', component: UpstreamsComponent },
   { path: 'approvals', component: ApprovalsComponent },
+  { path: 'ssh-access', component: SshAccessComponent },
   { path: 'audit', component: AuditComponent },
   { path: 'clients', component: ClientsComponent },
   { path: 'settings', component: SettingsComponent },

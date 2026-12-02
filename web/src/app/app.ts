@@ -35,6 +35,7 @@ import { RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
           <div class="nav-label">Govern</div>
           <a routerLink="/upstreams" routerLinkActive="active">MCP Upstreams</a>
           <a routerLink="/approvals" routerLinkActive="active">HITL Approvals</a>
+          <a routerLink="/ssh-access" routerLinkActive="active">SSH Access</a>
           <a routerLink="/audit" routerLinkActive="active">Audit Log</a>
         </div>
 
