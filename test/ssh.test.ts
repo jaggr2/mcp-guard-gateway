@@ -13,7 +13,10 @@ const mocks = vi.hoisted(() => ({
 }));
 
 // Fake `ssh-keygen`: records invocations and, for the signing call, writes the
-// cert artifact to `<pubkey-file>-cert.pub` exactly where the broker reads it.
+// cert artifact with the REAL ssh-keygen naming convention: for a key file
+// `foo.pub` the cert lands at `foo-cert.pub` (`.pub` is stripped first). The
+// stub must mirror reality exactly - a stub that writes where the broker looks
+// hides naming bugs (this caught a real `foo.pub-cert.pub` path bug on deploy).
 // Spread the original module so other `node:child_process` consumers
 // (e.g. sandboxes/proxy.ts's `promisify(execFile)`) stay intact.
 vi.mock("node:child_process", async (importOriginal) => {
@@ -25,7 +28,10 @@ vi.mock("node:child_process", async (importOriginal) => {
       mocks.calls.push({ cmd, argv });
       if (cmd === "ssh-keygen" && argv.includes("-s")) {
         const pubkeyFile = argv[argv.length - 1];
-        fs.writeFileSync(`${pubkeyFile}-cert.pub`, "ssh-ed25519-cert-v01@openssh.com FAKE_CERT_BLOB warden-ssh\n");
+        const certFile = pubkeyFile.endsWith(".pub")
+          ? `${pubkeyFile.slice(0, -4)}-cert.pub`
+          : `${pubkeyFile}-cert.pub`;
+        fs.writeFileSync(certFile, "ssh-ed25519-cert-v01@openssh.com FAKE_CERT_BLOB warden-ssh\n");
         return "";
       }
       if (cmd === "ssh-keygen" && argv.includes("-t")) {

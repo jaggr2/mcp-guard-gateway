@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HermesBridge } from "../hermes/bridge";
@@ -200,15 +200,30 @@ async function mintCertificate(
     pubkeyFile,
   ];
 
+  // ssh-keygen writes the cert next to the key with `.pub` STRIPPED: for a key
+  // file `foo.pub` the cert lands at `foo-cert.pub` (NOT `foo.pub-cert.pub`).
+  const certFile = pubkeyFile.endsWith(".pub")
+    ? `${pubkeyFile.slice(0, -4)}-cert.pub`
+    : `${pubkeyFile}-cert.pub`;
+
   let cert: string;
   try {
     execFileSync("ssh-keygen", signArgs, { encoding: "utf8", timeout: 10_000 });
-    cert = readFileSync(`${pubkeyFile}-cert.pub`, "utf8");
+    cert = readFileSync(certFile, "utf8");
   } catch (err) {
     return Response.json(
       { message: `SSH CA signing failed: ${err instanceof Error ? err.message : String(err)}` },
       { status: 502 }
     );
+  }
+
+  // Best-effort cleanup: never leave key material in the container's /tmp.
+  for (const f of [pubkeyFile, certFile, `${tmpPrefix}-key`, `${tmpPrefix}-key.pub`]) {
+    try {
+      unlinkSync(f);
+    } catch {
+      /* already gone */
+    }
   }
 
   const issuedAt = new Date().toISOString();
