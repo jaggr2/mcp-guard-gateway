@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { Hono, type MiddlewareHandler } from "hono";
 import type Database from "better-sqlite3";
 import type { GatewayConfig } from "../config";
+import { mintInstallationToken, resolveGithubAppConfig } from "../brokers/github-app";
 import type { HermesBridge } from "../hermes/bridge";
 import { NoopHermesBridge } from "../hermes/bridge";
 import { buildDeps } from "../mcp";
@@ -981,6 +982,41 @@ h1{margin:0 0 .5rem;font-size:1.4rem}p{color:#8b949e;margin:.3rem 0;font-size:.9
       updated_at: rules.length > 0 ? rules[rules.length - 1].created_at : new Date().toISOString(),
       rules: rules.map((r) => ({ id: r.id, pattern: r.rule, expires_at: r.expires_at })),
     });
+  });
+
+  // Operator GitHub token mint: a 60-minute, repo-restricted installation
+  // token for the human's own manual gh/git use (the App is the only
+  // long-lived credential; this endpoint mints the same tokens as /git-creds).
+  api.get("/github-token", operator, async (c) => {
+    const repoParam = new URL(c.req.url).searchParams.get("repo")?.trim() ?? "";
+    if (!repoParam || !/^[\w.-]+(\/[\w.-]+)?$/.test(repoParam)) {
+      return c.json({ error: "repo is required (owner/name or bare name)" }, 400);
+    }
+    const app = resolveGithubAppConfig(configStore);
+    if (!app) {
+      return c.json({ error: "GitHub App not configured (github.appId / github.installationId / app key)" }, 503);
+    }
+    const repoName = repoParam.split("/").pop() ?? repoParam;
+    try {
+      const minted = await mintInstallationToken(app, [repoName]);
+      const auth = c.get("auth");
+      await buildDeps(config, db, auth.callerId, auth.groups, notifier).store.insertAudit({
+        caller_id: auth.callerId,
+        tool: `github_token_mint:${repoParam}`,
+        args: JSON.stringify({ repo: repoParam }),
+        reason: "operator minted a temporary GitHub token",
+        decision: "auto-audited",
+        approved_by: null,
+        upstream_status: `app-token until ${minted.expiresAt}`,
+        expires_at: minted.expiresAt,
+      });
+      return c.json({ repo: repoParam, token: minted.token, expires_at: minted.expiresAt });
+    } catch (err) {
+      return c.json(
+        { error: `mint failed: ${err instanceof Error ? err.message : String(err)}` },
+        502
+      );
+    }
   });
 
   // Long-term export (lakehouse ingest; IC-4) ---------------------------------

@@ -2,6 +2,8 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import type { HermesBridge } from "../hermes/bridge";
 import { extractBearerOrApiKey, resolveCallerProject } from "../llm/proxy";
+import { recordAudit } from "../guards/reason";
+import { mintInstallationToken, resolveGithubAppConfig } from "./github-app";
 import type { SecretBox } from "../secrets";
 import type { ConfigStore } from "../store/config";
 import type { Store } from "../store/types";
@@ -152,6 +154,7 @@ export async function handleAwsCredsBroker(
 export async function handleGitCredsBroker(
   request: Request,
   configStore: ConfigStore,
+  store: Store,
   secrets: SecretBox
 ): Promise<Response> {
   const token = extractBearerOrApiKey(request);
@@ -162,7 +165,51 @@ export async function handleGitCredsBroker(
 
   configStore.touchProjectActivity(project.slug);
 
-  // Project-specific token first, then fallback to GITHUB_SANDBOX_TOKEN
+  // The project's repo: parsed from repoUrl ("owner/name"), falling back to
+  // the historical jaggr2/<slug> shape.
+  let repoFullName = `jaggr2/${project.slug}`;
+  try {
+    const path = new URL(project.repoUrl).pathname.replace(/^\//, "").replace(/\.git$/, "");
+    if (path.includes("/")) {
+      repoFullName = path;
+    }
+  } catch {
+    /* keep fallback */
+  }
+  const repoName = repoFullName.split("/").pop() ?? project.slug;
+
+  // Preferred: GitHub App installation token, restricted to exactly this repo,
+  // valid ~60 min. This makes the "scoped to jaggr2/<project>" guarantee true
+  // by construction (the mint response is scope-verified before it is handed out).
+  const app = resolveGithubAppConfig(configStore);
+  if (app) {
+    try {
+      const minted = await mintInstallationToken(app, [repoName]);
+      await recordAudit(
+        { store, callerId: project.slug },
+        `git_creds:${repoFullName}`,
+        { repo: repoFullName, expires_at: minted.expiresAt },
+        "app installation token minted (repo-restricted)",
+        "auto-audited",
+        { upstreamStatus: `app-token until ${minted.expiresAt}` }
+      );
+      return Response.json({
+        project: project.slug,
+        repo: repoFullName,
+        token: minted.token,
+        expires_at: minted.expiresAt,
+      });
+    } catch (err) {
+      return Response.json(
+        {
+          error: `GitHub App token mint failed: ${err instanceof Error ? err.message : String(err)}`,
+        },
+        { status: 502 }
+      );
+    }
+  }
+
+  // Legacy fallback (deprecated): per-project PAT first, then the shared one.
   const projSecretName = `GITHUB_TOKEN_${project.slug.toUpperCase().replace(/-/g, "_")}`;
   const cipher = configStore.getSecret(projSecretName) ?? configStore.getSecret("GITHUB_SANDBOX_TOKEN");
   let ghToken: string | null = null;
@@ -177,12 +224,16 @@ export async function handleGitCredsBroker(
     ghToken = process.env.GITHUB_SANDBOX_TOKEN ?? process.env.GITHUB_TOKEN ?? null;
   }
   if (!ghToken) {
-    return Response.json({ error: "No GitHub token configured in Warden secrets" }, { status: 404 });
+    return Response.json(
+      { error: "No GitHub credentials configured (GitHub App or token) in Warden secrets" },
+      { status: 404 }
+    );
   }
 
   return Response.json({
     project: project.slug,
-    repo: `jaggr2/${project.slug}`,
+    repo: repoFullName,
     token: ghToken,
+    expires_at: null,
   });
 }

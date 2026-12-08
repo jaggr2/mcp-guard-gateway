@@ -4,6 +4,7 @@ import type { Deps } from "../deps";
 import type { CallToolResult, Tool } from "../types";
 import { errorResult, jsonResult } from "../types";
 import { checkApproval, startApproval } from "../guards/hitl";
+import { githubTokenFor } from "../brokers/github-app";
 import { readMemoryFile, syncAgentMemory } from "../memory/files";
 import { processLearningProposal } from "../memory/learning";
 import { SecretBox } from "../secrets";
@@ -533,16 +534,27 @@ async function buildDailyBriefingContext(
   }
 
   const secretBox = new SecretBox(deps.config.masterKey);
-  const ghCipher = deps.configStore.getSecret("GITHUB_SANDBOX_TOKEN");
-  const ghToken = ghCipher
-    ? (() => {
-        try {
-          return secretBox.decrypt(ghCipher);
-        } catch {
-          return null;
-        }
-      })()
-    : process.env.GITHUB_SANDBOX_TOKEN ?? process.env.GITHUB_TOKEN ?? null;
+  // GitHub App installation token preferred (repo-restricted, ~60 min); the
+  // shared PAT remains only as the deprecated fallback.
+  const ghRepos = ["jaggr2/home-control-server-config", "jaggr2/rsearch"];
+  let ghToken: string | null = null;
+  try {
+    ghToken = (await githubTokenFor(deps.configStore, ghRepos))?.token ?? null;
+  } catch {
+    ghToken = null;
+  }
+  if (!ghToken) {
+    const ghCipher = deps.configStore.getSecret("GITHUB_SANDBOX_TOKEN");
+    ghToken = ghCipher
+      ? (() => {
+          try {
+            return secretBox.decrypt(ghCipher);
+          } catch {
+            return null;
+          }
+        })()
+      : process.env.GITHUB_SANDBOX_TOKEN ?? process.env.GITHUB_TOKEN ?? null;
+  }
 
   const githubIssues: { repo: string; number: number; title: string; labels: string[]; updatedAt: string; url: string }[] = [];
   if (ghToken) {
