@@ -173,9 +173,9 @@ export function createApp(env: Record<string, string | undefined>): Hono {
   });
 
   app.get("/healthz", (c) => {
-    const upstreams = configStore.listUpstreams().length;
-    const sandboxes = configStore.listProjects().length;
-    return c.json({ ok: true, service: "warden", upstreams, sandboxes });
+    // Liveness only: deliberately minimal - no counts, versions or inventory
+    // (the endpoint is edge-exempt and answers to the public internet).
+    return c.json({ ok: true });
   });
 
   // OAuth discovery ----------------------------------------------------------
