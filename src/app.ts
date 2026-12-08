@@ -208,7 +208,9 @@ export function createApp(env: Record<string, string | undefined>): Hono {
   app.get("/aws-creds", async (c) =>
     handleAwsCredsBroker(c.req.raw, configStore, baseDeps.store, secrets, notifier)
   );
-  app.get("/git-creds", async (c) => handleGitCredsBroker(c.req.raw, configStore, secrets));
+  app.get("/git-creds", async (c) =>
+    handleGitCredsBroker(c.req.raw, configStore, baseDeps.store, secrets)
+  );
   app.get("/ssh-creds", async (c) =>
     handleSshCredsBroker(c.req.raw, configStore, baseDeps.store, secrets, notifier)
   );
